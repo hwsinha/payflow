@@ -1,0 +1,17 @@
+spring:
+  application:
+    name: payflow
+  datasource:
+    url: jdbc:postgresql://localhost:5432/payflow
+    username: payflow_user
+    password: payflow_password
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+  data:
+    redis:
+      host: localhost
+      port: 6379
