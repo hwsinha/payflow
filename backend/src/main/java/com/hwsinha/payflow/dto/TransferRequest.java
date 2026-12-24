@@ -8,7 +8,6 @@ import java.math.BigDecimal;
 import java.util.UUID;
 
 public record TransferRequest(
-        @NotBlank String idempotencyKey,
         @NotNull UUID fromAccountId,
         @NotNull UUID toAccountId,
         @NotNull @DecimalMin("0.0001") BigDecimal amount,

@@ -1,13 +1,13 @@
 package com.hwsinha.payflow.service;
 
 import com.hwsinha.payflow.domain.*;
-import com.hwsinha.payflow.dto.CreateAccountRequest;
-import com.hwsinha.payflow.dto.TransactionResponse;
-import com.hwsinha.payflow.dto.TransferRequest;
+import com.hwsinha.payflow.dto.*;
 import com.hwsinha.payflow.repository.AccountRepository;
 import com.hwsinha.payflow.repository.LedgerEntryRepository;
 import com.hwsinha.payflow.repository.TransactionRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -36,33 +36,33 @@ public class LedgerService {
     }
 
     @Transactional
-    public TransactionResponse deposit(String idempotencyKey, UUID accountId, BigDecimal amount, String description) {
+    public TransactionResponse deposit(String idempotencyKey, DepositRequest request) {
         var existing = transactionRepository.findByIdempotencyKey(idempotencyKey);
         if (existing.isPresent()) {
             return TransactionResponse.from(existing.get());
         }
 
-        Account account = accountRepository.findByIdForUpdate(accountId)
-                .orElseThrow(() -> new IllegalArgumentException("Account not found: " + accountId));
+        Account account = accountRepository.findByIdForUpdate(request.accountId())
+                .orElseThrow(() -> new IllegalArgumentException("Account not found: " + request.accountId()));
 
         Transaction tx = transactionRepository.save(
-                new Transaction(idempotencyKey, TransactionType.DEPOSIT, description)
+                new Transaction(idempotencyKey, TransactionType.DEPOSIT, request.description())
         );
 
-        account.credit(amount);
-        ledgerEntryRepository.save(new LedgerEntry(tx, account, EntryType.CREDIT, amount));
+        account.credit(request.amount());
+        ledgerEntryRepository.save(new LedgerEntry(tx, account, EntryType.CREDIT, request.amount()));
 
         tx.markCompleted();
         return TransactionResponse.from(tx);
     }
 
     @Transactional
-    public TransactionResponse transfer(TransferRequest request) {
-        var existing = transactionRepository.findByIdempotencyKey(request.idempotencyKey());
+    public TransactionResponse transfer(String idempotencyKey, TransferRequest request) {
+        var existing = transactionRepository.findByIdempotencyKey(idempotencyKey);
         if (existing.isPresent()) {
             return TransactionResponse.from(existing.get());
         }
-        if(request.fromAccountId().equals(request.toAccountId())){
+        if (request.fromAccountId().equals(request.toAccountId())) {
             throw new IllegalArgumentException("Self-Transfer is prohibited");
         }
         validatePositive(request.amount());
@@ -81,11 +81,11 @@ public class LedgerService {
         Account fromAccount = firstLocked.getId().equals(request.fromAccountId()) ? firstLocked : secondLocked;
         Account toAccount = firstLocked.getId().equals(request.toAccountId()) ? firstLocked : secondLocked;
 
-        if(!fromAccount.getCurrency().equals(toAccount.getCurrency())){
+        if (!fromAccount.getCurrency().equals(toAccount.getCurrency())) {
             throw new IllegalArgumentException("Cross currency transfers are not supported");
         }
         Transaction tx = transactionRepository.save(
-                new Transaction(request.idempotencyKey(), TransactionType.TRANSFER, request.description())
+                new Transaction(idempotencyKey, TransactionType.TRANSFER, request.description())
         );
         fromAccount.debit(request.amount());
         toAccount.credit(request.amount());
@@ -94,9 +94,27 @@ public class LedgerService {
         tx.markCompleted();
         return TransactionResponse.from(tx);
     }
+
+    @Transactional(readOnly = true)
+    public AccountResponse getAccount(UUID accountId) {
+        Account account = accountRepository.findById(accountId)
+                .orElseThrow(() -> new IllegalArgumentException("Account not found: " + accountId));
+        return AccountResponse.from(account);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<LedgerEntryResponse> getAccountStatement(UUID accountId, Pageable pageable) {
+        if (!accountRepository.existsById(accountId)) {
+            throw new IllegalArgumentException("Account not found: " + accountId);
+        }
+        return ledgerEntryRepository.findByAccountIdOrderByCreatedAtDesc(accountId, pageable)
+                .map(LedgerEntryResponse::from);
+    }
+
     private void validatePositive(BigDecimal amount) {
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Amount must be greater than zero");
         }
     }
+
 }
