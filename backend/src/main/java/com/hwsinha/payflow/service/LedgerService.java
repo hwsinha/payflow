@@ -2,12 +2,18 @@ package com.hwsinha.payflow.service;
 
 import com.hwsinha.payflow.domain.*;
 import com.hwsinha.payflow.dto.*;
+import com.hwsinha.payflow.entity.User;
 import com.hwsinha.payflow.repository.AccountRepository;
 import com.hwsinha.payflow.repository.LedgerEntryRepository;
 import com.hwsinha.payflow.repository.TransactionRepository;
+import com.hwsinha.payflow.repository.UserRepository;
+import jakarta.persistence.EntityNotFoundException;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -21,17 +27,22 @@ public class LedgerService {
     private final AccountRepository accountRepository;
     private final TransactionRepository transactionRepository;
     private final LedgerEntryRepository ledgerEntryRepository;
+    private final UserRepository userRepository;
 
     @Transactional
     public Account createAccount(CreateAccountRequest request) {
         if (accountRepository.existsByEmail(request.email())) {
             throw new IllegalArgumentException("Account already exists for email: " + request.email());
         }
+        User owner = userRepository.findById(getCurrentUserId())
+                .orElseThrow(() -> new EntityNotFoundException("Authenticated user not found"));
         Account account = new Account(
                 request.ownerName(),
                 request.email(),
-                request.currency().toUpperCase()
+                request.currency().toUpperCase(),
+                owner
         );
+
         return accountRepository.save(account);
     }
 
@@ -41,9 +52,11 @@ public class LedgerService {
         if (existing.isPresent()) {
             return TransactionResponse.from(existing.get());
         }
-
+        validatePositive(request.amount());
         Account account = accountRepository.findByIdForUpdate(request.accountId())
                 .orElseThrow(() -> new IllegalArgumentException("Account not found: " + request.accountId()));
+
+        verifyOwnership(account);
 
         Transaction tx = transactionRepository.save(
                 new Transaction(idempotencyKey, TransactionType.DEPOSIT, request.description())
@@ -81,6 +94,8 @@ public class LedgerService {
         Account fromAccount = firstLocked.getId().equals(request.fromAccountId()) ? firstLocked : secondLocked;
         Account toAccount = firstLocked.getId().equals(request.toAccountId()) ? firstLocked : secondLocked;
 
+        verifyOwnership(fromAccount);
+
         if (!fromAccount.getCurrency().equals(toAccount.getCurrency())) {
             throw new IllegalArgumentException("Cross currency transfers are not supported");
         }
@@ -98,15 +113,18 @@ public class LedgerService {
     @Transactional(readOnly = true)
     public AccountResponse getAccount(UUID accountId) {
         Account account = accountRepository.findById(accountId)
-                .orElseThrow(() -> new IllegalArgumentException("Account not found: " + accountId));
+                .orElseThrow(() -> new EntityNotFoundException("Account not found"));
+        verifyOwnership(account);
+
         return AccountResponse.from(account);
     }
 
     @Transactional(readOnly = true)
     public Page<LedgerEntryResponse> getAccountStatement(UUID accountId, Pageable pageable) {
-        if (!accountRepository.existsById(accountId)) {
-            throw new IllegalArgumentException("Account not found: " + accountId);
-        }
+        Account account = accountRepository.findById(accountId)
+                .orElseThrow(() -> new EntityNotFoundException("Account not found"));
+
+        verifyOwnership(account);
         return ledgerEntryRepository.findByAccountIdOrderByCreatedAtDesc(accountId, pageable)
                 .map(LedgerEntryResponse::from);
     }
@@ -117,4 +135,18 @@ public class LedgerService {
         }
     }
 
+    private UUID getCurrentUserId() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !(auth.getPrincipal() instanceof UUID userId)) {
+            throw new AccessDeniedException("Unauthenticated access");
+        }
+        return userId;
+    }
+
+    private void verifyOwnership(Account account) {
+        UUID currentUserId = getCurrentUserId();
+        if (account.getUser() == null || !account.getUser().getId().equals(currentUserId)) {
+            throw new AccessDeniedException("You do not have permission to access this account");
+        }
+    }
 }
