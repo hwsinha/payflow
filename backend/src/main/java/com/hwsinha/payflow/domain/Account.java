@@ -1,5 +1,6 @@
 package com.hwsinha.payflow.domain;
 
+import com.hwsinha.payflow.entity.User;
 import jakarta.persistence.*;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -35,13 +36,18 @@ public class Account {
     @Column(nullable = false)
     private Long version;
 
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "user_id")
+    private User user;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
-    public Account(String ownerName, String email, String currency) {
+    public Account(String ownerName, String email, String currency, User owner) {
         this.ownerName = ownerName;
         this.email = email;
         this.currency = currency;
+        this.user = owner;
         this.balance = BigDecimal.ZERO;
         this.createdAt = Instant.now();
     }

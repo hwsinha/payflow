@@ -1,13 +1,11 @@
 package com.hwsinha.payflow;
 
-import com.hwsinha.payflow.dto.AccountResponse;
-import com.hwsinha.payflow.dto.CreateAccountRequest;
-import com.hwsinha.payflow.dto.DepositRequest;
-import com.hwsinha.payflow.dto.TransactionResponse;
-import com.hwsinha.payflow.dto.TransferRequest;
+import com.hwsinha.payflow.domain.Account;
+import com.hwsinha.payflow.dto.*;
 import com.hwsinha.payflow.repository.AccountRepository;
 import com.hwsinha.payflow.repository.LedgerEntryRepository;
 import com.hwsinha.payflow.repository.TransactionRepository;
+import com.hwsinha.payflow.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -53,21 +51,25 @@ class LedgerConcurrencyIntegrationTest {
     @Autowired private TransactionRepository transactionRepository;
     @Autowired private LedgerEntryRepository ledgerEntryRepository;
     @Autowired private StringRedisTemplate redisTemplate;
+    @Autowired private UserRepository userRepository;
 
     @BeforeEach
     void cleanState() {
         ledgerEntryRepository.deleteAll();
         transactionRepository.deleteAll();
         accountRepository.deleteAll();
+        userRepository.deleteAll();
         redisTemplate.getConnectionFactory().getConnection().serverCommands().flushAll();
     }
 
     @Test
     void concurrentBidirectionalTransfers_shouldNeverDeadlockAndPreserveBalances() throws InterruptedException {
-        UUID accountA = createAccount("Harsh", "harsh@payflow.dev");
-        UUID accountB = createAccount("Sinha", "sinha@payflow.dev");
-        deposit(accountA, new BigDecimal("1000.00"), "init-a");
-        deposit(accountB, new BigDecimal("1000.00"), "init-b");
+        String tokenA = registerUser("User A", "alice@payflow.test", "Password@123");
+        String tokenB = registerUser("User B", "bob@payflow.test", "Password@123");
+        UUID accountA = createAccount(tokenA, "User A", "alice@payflow.test");
+        UUID accountB = createAccount(tokenB, "User B", "bob@payflow.test");
+        deposit(tokenA, accountA, new BigDecimal("1000.00"), "dep-init-1");
+        deposit(tokenB, accountB, new BigDecimal("1000.00"), "dep-init-2");
 
         int totalThreads = 20;
         ExecutorService executor = Executors.newFixedThreadPool(totalThreads);
@@ -82,8 +84,9 @@ class LedgerConcurrencyIntegrationTest {
                 try {
                     startGate.await();
                     UUID from = aToB ? accountA : accountB;
+                    String token= aToB ? tokenA : tokenB;
                     UUID to = aToB ? accountB : accountA;
-                    HttpStatusCode status = transfer(from, to, new BigDecimal("100.00"), idemKey);
+                    HttpStatusCode status = transfer(token, from, to, new BigDecimal("100.00"), idemKey);
                     if (status == HttpStatus.CREATED) {
                         successCount.incrementAndGet();
                     }
@@ -112,9 +115,12 @@ class LedgerConcurrencyIntegrationTest {
 
     @Test
     void duplicateIdempotencyKeyBurst_shouldOnlyDebitOnce() throws InterruptedException {
-        UUID accountA = createAccount("Harsh", "harsh@payflow.dev");
-        UUID accountB = createAccount("Sinha", "sinha@payflow.dev");
-        deposit(accountA, new BigDecimal("500.00"), "init-a");
+        String tokenA = registerUser("User A", "alice@payflow.test", "Password@123");
+        String tokenB = registerUser("User B", "bob@payflow.test", "Password@123");
+
+        UUID accountA = createAccount(tokenA, "User A", "alice@payflow.test");
+        UUID accountB = createAccount(tokenB, "User B", "bob@payflow.test");
+        deposit(tokenA, accountA, new BigDecimal("500.00"), "dep-init-1");
 
         int totalThreads = 10;
         ExecutorService executor = Executors.newFixedThreadPool(totalThreads);
@@ -125,7 +131,7 @@ class LedgerConcurrencyIntegrationTest {
             executor.submit(() -> {
                 try {
                     startGate.await();
-                    transfer(accountA, accountB, new BigDecimal("200.00"), "burst-key-1");
+                    transfer(tokenA, accountA, accountB, new BigDecimal("200.00"), "burst-key-1");
                 } catch (Exception ignored) {
                 } finally {
                     doneGate.countDown();
@@ -145,9 +151,37 @@ class LedgerConcurrencyIntegrationTest {
         assertThat(ledgerEntryRepository.count()).isEqualTo(3);
     }
 
-    private UUID createAccount(String name, String email) {
+    @Test
+    void crossUserTransferAndRead_shouldReturnForbidden() {
+        String tokenA = registerUser("User A", "alice@payflow.test", "Password@123");
+        String tokenB = registerUser("User B", "bob@payflow.test", "Password@123");
+
+        UUID accountA = createAccount(tokenA, "User A", "alice@payflow.test");
+        UUID accountB = createAccount(tokenB, "User B", "bob@payflow.test");
+        deposit(tokenA, accountA, new BigDecimal("500.00"), "dep-init-1");
+
+        restTestClient.post()
+                .uri("/api/v1/transactions/transfer")
+                .header("Authorization", "Bearer " + tokenB)
+                .header("Idempotency-Key", "evil-transfer-1")
+                .body(new TransferRequest(accountA, accountB, new BigDecimal("200.00"), "Unauthorized attempt"))
+                .exchange()
+                .expectStatus().isForbidden();
+
+        restTestClient.get()
+                .uri("/api/v1/accounts/" + accountA)
+                .header("Authorization", "Bearer " + tokenB)
+                .exchange()
+                .expectStatus().isForbidden();
+
+        Account untouched = accountRepository.findById(accountA).orElseThrow();
+        assertThat(untouched.getBalance()).isEqualByComparingTo("500.00");
+    }
+
+    private UUID createAccount(String token, String name, String email) {
         AccountResponse body = restTestClient.post()
                 .uri("/api/v1/accounts")
+                .header("Authorization", "Bearer " + token)
                 .body(new CreateAccountRequest(name, email, "INR"))
                 .exchange()
                 .expectStatus().isCreated()
@@ -158,22 +192,38 @@ class LedgerConcurrencyIntegrationTest {
         return body.id();
     }
 
-    private void deposit(UUID accountId, BigDecimal amount, String idemKey) {
+    private void deposit(String token, UUID accountId, BigDecimal amount, String idemKey) {
         restTestClient.post()
                 .uri("/api/v1/transactions/deposit")
+                .header("Authorization", "Bearer " + token)
                 .header("Idempotency-Key", idemKey)
                 .body(new DepositRequest(accountId, amount, "Initial deposit"))
                 .exchange()
                 .expectStatus().isCreated();
     }
 
-    private HttpStatusCode transfer(UUID from, UUID to, BigDecimal amount, String idemKey) {
+    private HttpStatusCode transfer(String token, UUID from, UUID to, BigDecimal amount, String idemKey) {
         return restTestClient.post()
                 .uri("/api/v1/transactions/transfer")
                 .header("Idempotency-Key", idemKey)
+                .header("Authorization", "Bearer " + token)
                 .body(new TransferRequest(from, to, amount, "Concurrent test"))
                 .exchange()
                 .returnResult(TransactionResponse.class)
                 .getStatus();
+    }
+
+    private String registerUser(String fullName, String email, String password) {
+        AuthResponse response = restTestClient.post()
+                .uri("/api/v1/auth/register")
+                .body(new RegisterRequest(fullName, email, password))
+                .exchange()
+                .expectStatus().isCreated()
+                .expectBody(AuthResponse.class)
+                .returnResult()
+                .getResponseBody();
+
+        assertThat(response).isNotNull();
+        return response.token();
     }
 }
